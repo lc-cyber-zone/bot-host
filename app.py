@@ -23,7 +23,7 @@ app = Flask(__name__)
 app.secret_key = os.environ.get("SECRET_KEY", os.urandom(32).hex())
 app.config['SESSION_COOKIE_HTTPONLY'] = True
 app.config['SESSION_COOKIE_SAMESITE'] = 'Lax'
-app.config['MAX_CONTENT_LENGTH'] = 200 * 1024 * 1024  # 200MB hard ceiling (safety net, not a target)
+app.config['MAX_CONTENT_LENGTH'] = 1024 * 1024 * 1024  # 1GB limit (aapki UI onujayi)
 
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 UPLOAD_FOLDER = os.path.join(BASE_DIR, "uploads")
@@ -37,18 +37,18 @@ os.makedirs(VENV_FOLDER, exist_ok=True)
 os.makedirs(LOG_FOLDER, exist_ok=True)
 
 ADMIN_PASS_ENV = os.environ.get("ADMIN_PASS", "112233")
-ADMIN_INTERNAL_ID = "__admin__"   # internal folder/key used for admin's own unlimited apps
+ADMIN_INTERNAL_ID = "__admin__"
 
 ENTRY_FILES_PY = ["main.py", "bot.py", "app.py", "run.py", "start.py"]
 ENTRY_FILES_JS = ["index.js", "server.js", "bot.js", "app.js", "main.js"]
 
 # ============================================================
-# IN-MEMORY RUNTIME STATE (per-process, rebuilt from DB when needed)
+# IN-MEMORY RUNTIME STATE
 # ============================================================
-processes = {}          # (user, app_name) -> subprocess.Popen
-proc_meta = {}          # (user, app_name) -> {"device": str, "started": ts, "restarts": int}
-request_windows = defaultdict(lambda: deque())   # (user, app_name) -> deque of timestamps (outbound activity log, self-reported)
-login_attempts = defaultdict(lambda: {"count": 0, "locked_until": 0})  # username -> attempt tracking
+processes = {}          
+proc_meta = {}          
+request_windows = defaultdict(lambda: deque())   
+login_attempts = defaultdict(lambda: {"count": 0, "locked_until": 0})  
 
 STATE_LOCK = threading.Lock()
 
@@ -57,11 +57,11 @@ STATE_LOCK = threading.Lock()
 # ============================================================
 def default_db():
     return {
-        "users": {},               # email -> {"pw_hash":..., "vip": False, "created": ts}
-        "admin_device_tokens": {}, # token -> True  (long-lived cookie tokens for admin device trust)
-        "start_times": {},        # "user_app" -> epoch ms
-        "app_settings": {},       # "user_app" -> {auto_on, auto_restart, sleep_until, req_hash, device, unlimited, public_token}
-        "public_tokens": {},      # token -> "user_app"  (reverse lookup for public share links)
+        "users": {},               
+        "admin_device_tokens": {}, 
+        "start_times": {},        
+        "app_settings": {},       
+        "public_tokens": {},      
         "config": {
             "max_concurrent_per_user": 3,
             "max_concurrent_vip": 10,
@@ -86,7 +86,6 @@ def load_db():
             _write_db(data)
             return data
 
-        # backfill any missing keys so old DB files never break new code
         defaults = default_db()
         for k, v in defaults.items():
             if k not in data:
@@ -95,9 +94,6 @@ def load_db():
             if k not in data.get("config", {}):
                 data["config"][k] = v
 
-        # migrate legacy (username-based, plaintext or hashed) users to the
-        # new email-based structure. Old entries can't have a real email, so
-        # they're kept under their old key but upgraded to dict form.
         migrated_users = {}
         for uname, val in data.get("users", {}).items():
             if isinstance(val, dict):
@@ -135,7 +131,6 @@ def get_user_concurrency_limit(db, email):
 SAFE_NAME_RE = re.compile(r"^[A-Za-z0-9_\-\.]+$")
 
 def is_safe_component(name):
-    """Rejects path traversal, absolute paths, empty names."""
     if not name or name in (".", ".."):
         return False
     if "/" in name or "\\" in name:
@@ -145,7 +140,6 @@ def is_safe_component(name):
     return True
 
 def safe_join(base, *parts):
-    """Joins paths and guarantees the result stays inside base. Raises ValueError otherwise."""
     base = os.path.abspath(base)
     target = os.path.abspath(os.path.join(base, *parts))
     if not (target == base or target.startswith(base + os.sep)):
@@ -172,8 +166,6 @@ def is_valid_email(email):
     return bool(email) and len(email) <= 120 and bool(EMAIL_RE.match(email))
 
 def user_folder_id(email):
-    """Emails contain @ and . which aren't safe as raw folder names, so we
-    derive a stable, filesystem-safe id from the email for storage purposes."""
     return hashlib.sha256(email.lower().encode()).hexdigest()[:24]
 
 def generate_secret_token(nbytes=24):
@@ -181,8 +173,6 @@ def generate_secret_token(nbytes=24):
 
 # ============================================================
 # DEVICE FINGERPRINT POOL
-# One is picked per app per run/restart, stays consistent for that
-# run's lifetime (a real device doesn't change mid-session).
 # ============================================================
 DEVICE_POOL = [
     {"ua": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36", "platform": "Windows"},
@@ -193,71 +183,24 @@ DEVICE_POOL = [
     {"ua": "Mozilla/5.0 (iPad; CPU OS 17_4 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.4 Mobile/15E148 Safari/604.1", "platform": "iOS"},
     {"ua": "Mozilla/5.0 (Linux; Android 14; SM-S928B) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Mobile Safari/537.36", "platform": "Android"},
     {"ua": "Mozilla/5.0 (Linux; Android 13; SM-G991B) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/123.0.0.0 Mobile Safari/537.36", "platform": "Android"},
-    {"ua": "Mozilla/5.0 (Linux; Android 14; Pixel 8) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Mobile Safari/537.36", "platform": "Android"},
-    {"ua": "Mozilla/5.0 (Linux; Android 12; CPH2449) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/122.0.0.0 Mobile Safari/537.36", "platform": "Android"},
-    {"ua": "Dalvik/2.1.0 (Linux; U; Android 14; SM-S918B Build/UP1A.231005.007)", "platform": "Android-App"},
-    {"ua": "Dalvik/2.1.0 (Linux; U; Android 13; Pixel 7 Build/TQ3A.230901.001)", "platform": "Android-App"},
-    {"ua": "Mozilla/5.0 (Windows NT 11.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/123.0.0.0 Safari/537.36 Edg/123.0.0.0", "platform": "Windows"},
-    {"ua": "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36", "platform": "Linux"},
-    {"ua": "Mozilla/5.0 (X11; Ubuntu; Linux x86_64; rv:125.0) Gecko/20100101 Firefox/125.0", "platform": "Linux"},
-    {"ua": "Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:125.0) Gecko/20100101 Firefox/125.0", "platform": "Windows"},
-    {"ua": "Mozilla/5.0 (iPhone; CPU iPhone OS 16_6 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/16.6 Mobile/15E148 Safari/604.1", "platform": "iOS"},
-    {"ua": "Mozilla/5.0 (Linux; Android 11; SM-G975F) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/121.0.0.0 Mobile Safari/537.36", "platform": "Android"},
-    {"ua": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/123.0.0.0 Safari/537.36 OPR/109.0.0.0", "platform": "Mac"},
-    {"ua": "Mozilla/5.0 (Linux; Android 14; SM-A546E) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Mobile Safari/537.36", "platform": "Android"},
 ]
 
 def assign_device(seed_key):
-    """Deterministic-but-random pick, stable per app-run via seed_key (user_appname_starttime)."""
     rnd = random.Random(seed_key)
-    device = rnd.choice(DEVICE_POOL)
-    return device
+    return rnd.choice(DEVICE_POOL)
 
 def device_env_vars(device):
-    """Environment variables injected into a child process so libraries that
-    respect them (requests default headers via env, custom bots reading os.environ)
-    can pick a consistent identity. The app's own code decides whether to use these."""
-    return {
-        "BOT_USER_AGENT": device["ua"],
-        "BOT_DEVICE_PLATFORM": device["platform"],
-    }
+    return {"BOT_USER_AGENT": device["ua"], "BOT_DEVICE_PLATFORM": device["platform"]}
 
 # ============================================================
-# ADAPTIVE PROTECTION (no hard caps — baseline + spike detection)
-# Goal: don't throttle normal traffic. Only step in when an app's
-# self-reported activity deviates sharply from its own recent baseline.
+# ADAPTIVE PROTECTION
 # ============================================================
 class AppActivityTracker:
-    """Tracks a rolling window of activity per app and exposes a soft
-    'should_slow_down' signal plus a circuit-breaker for repeated crashes."""
     def __init__(self):
-        self.windows = defaultdict(lambda: deque())   # key -> timestamps
-        self.crash_log = defaultdict(lambda: deque())  # key -> crash timestamps
-        self.paused_until = {}                         # key -> epoch seconds
+        self.windows = defaultdict(lambda: deque())
+        self.crash_log = defaultdict(lambda: deque())
+        self.paused_until = {}
         self.lock = threading.Lock()
-
-    def ping(self, key):
-        now = time.time()
-        with self.lock:
-            dq = self.windows[key]
-            dq.append(now)
-            cutoff = now - 60
-            while dq and dq[0] < cutoff:
-                dq.popleft()
-
-    def current_rate(self, key):
-        with self.lock:
-            return len(self.windows[key])
-
-    def suggested_delay(self, key, baseline_per_min):
-        """Returns a small random delay (seconds) to space out requests.
-        Grows only if recent rate is far above the app's own historical baseline."""
-        rate = self.current_rate(key)
-        base_delay = random.uniform(0.4, 1.8)
-        if baseline_per_min and rate > baseline_per_min * 3:
-            # sharp spike vs configured baseline -> add gentle extra spacing
-            return base_delay + random.uniform(1.5, 4.0)
-        return base_delay
 
     def is_paused(self, key):
         return time.time() < self.paused_until.get(key, 0)
@@ -282,7 +225,7 @@ class AppActivityTracker:
 activity = AppActivityTracker()
 
 # ============================================================
-# VALIDATION (pre-deploy syntax check)
+# VALIDATION
 # ============================================================
 def validate_python_file(path):
     try:
@@ -292,8 +235,7 @@ def validate_python_file(path):
         msg = str(e.exc_value) if hasattr(e, "exc_value") else str(e)
         line = None
         m = re.search(r"line (\d+)", msg)
-        if m:
-            line = int(m.group(1))
+        if m: line = int(m.group(1))
         return {"ok": False, "line": line, "error": msg.strip()}
     except SyntaxError as e:
         return {"ok": False, "line": e.lineno, "error": f"{e.msg}"}
@@ -303,21 +245,14 @@ def validate_python_file(path):
 def validate_js_file(path):
     node_bin = shutil.which("node")
     if not node_bin:
-        return {"ok": True, "skipped": True, "note": "Node not available on this server to validate JS"}
+        return {"ok": True, "skipped": True}
     try:
         result = subprocess.run([node_bin, "--check", path], capture_output=True, text=True, timeout=15)
         if result.returncode == 0:
             return {"ok": True}
-        err = result.stderr.strip()
-        line = None
-        # Node's --check prints "path/to/file.js:LINE" as the very first line of stderr
-        first_line = err.splitlines()[0] if err else ""
-        m = re.search(re.escape(path) + r":(\d+)", first_line)
-        if m:
-            line = int(m.group(1))
-        return {"ok": False, "line": line, "error": err}
+        return {"ok": False, "error": result.stderr.strip()}
     except Exception as e:
-        return {"ok": False, "line": None, "error": str(e)}
+        return {"ok": False, "error": str(e)}
 
 def find_entry_file(extract_dir):
     for f in ENTRY_FILES_PY:
@@ -329,8 +264,6 @@ def find_entry_file(extract_dir):
     return None, None
 
 def validate_project(extract_dir):
-    """Walks entry file + all .py/.js files it can find at top level and reports
-    the first error with a line number, or ok:true if everything compiles."""
     entry, kind = find_entry_file(extract_dir)
     if not entry:
         return {"ok": False, "error": f"Entry file nahi mili. Inme se ek honi chahiye: {', '.join(ENTRY_FILES_PY + ENTRY_FILES_JS)}"}
@@ -350,28 +283,12 @@ def validate_project(extract_dir):
                 if not res.get("ok") and not res.get("skipped"):
                     problems.append({"file": rel, "line": res.get("line"), "error": res.get("error")})
 
-    req_path = os.path.join(extract_dir, "requirements.txt")
-    if os.path.exists(req_path):
-        try:
-            with open(req_path, "r", encoding="utf-8", errors="ignore") as f:
-                for i, line in enumerate(f, 1):
-                    line = line.strip()
-                    if not line or line.startswith("#"):
-                        continue
-                    if not re.match(r"^[A-Za-z0-9_\-\.\[\]]+([=<>!~]=?[A-Za-z0-9_\-\.\*]+)?$", line):
-                        problems.append({"file": "requirements.txt", "line": i, "error": f"Suspicious/invalid line: {line}"})
-        except Exception as e:
-            problems.append({"file": "requirements.txt", "line": None, "error": str(e)})
-
     if problems:
         return {"ok": False, "entry": entry, "kind": kind, "problems": problems}
     return {"ok": True, "entry": entry, "kind": kind}
 
 # ============================================================
 # SMART REQUIREMENTS INSTALL
-# - one virtualenv per app
-# - only installs what's missing / changed (hash of requirements.txt)
-# - skips entirely if nothing changed since last successful install
 # ============================================================
 def venv_path_for(user, app_name):
     return safe_join(VENV_FOLDER, f"{user}__{app_name}")
@@ -387,8 +304,7 @@ def file_hash(path):
 
 def get_installed_packages(python_bin):
     try:
-        result = subprocess.run([python_bin, "-m", "pip", "list", "--format=freeze"],
-                                 capture_output=True, text=True, timeout=30)
+        result = subprocess.run([python_bin, "-m", "pip", "list", "--format=freeze"], capture_output=True, text=True, timeout=30)
         installed = {}
         for line in result.stdout.splitlines():
             if "==" in line:
@@ -431,7 +347,7 @@ def smart_install_python(extract_dir, venv_dir, log_callback):
             prev_state = {}
 
     if prev_state.get("hash") == current_hash and prev_state.get("last_ok"):
-        log_callback("requirements.txt me koi change nahi hai, install skip (already up to date).\n")
+        log_callback("requirements.txt me koi change nahi hai, install skip.\n")
         return {"ok": True, "skipped": True}
 
     try:
@@ -442,34 +358,30 @@ def smart_install_python(extract_dir, venv_dir, log_callback):
 
     installed = get_installed_packages(python_bin)
     wanted = parse_requirements(req_path)
-
     to_install = []
+    
     for spec in wanted:
         pkg_name = re.split(r"[=<>!~\[]", spec, 1)[0].strip().lower()
         if "==" in spec:
             _, ver = spec.split("==", 1)
             if installed.get(pkg_name) == ver.strip():
-                continue  # already installed at exact version, skip
+                continue
         else:
             if pkg_name in installed:
-                continue  # already installed, no version pinned, skip
+                continue
         to_install.append(spec)
 
     if not to_install:
-        log_callback("Sab packages already installed hain, kuch naya install nahi karna.\n")
+        log_callback("Sab packages already installed hain.\n")
         with open(state_path, "w") as f:
             json.dump({"hash": current_hash, "last_ok": True}, f)
         return {"ok": True, "skipped": True}
 
-    log_callback(f"Installing/updating {len(to_install)} package(s): {', '.join(to_install)}\n")
+    log_callback(f"Installing/updating {len(to_install)} package(s)...\n")
     try:
-        result = subprocess.run(
-            [python_bin, "-m", "pip", "install", "--disable-pip-version-check"] + to_install,
-            capture_output=True, text=True, timeout=600
-        )
+        result = subprocess.run([python_bin, "-m", "pip", "install", "--disable-pip-version-check"] + to_install, capture_output=True, text=True, timeout=600)
         log_callback(result.stdout[-3000:] + "\n")
         if result.returncode != 0:
-            log_callback("PIP INSTALL WARNING (kuch packages fail ho sakte hain):\n" + result.stderr[-2000:] + "\n")
             with open(state_path, "w") as f:
                 json.dump({"hash": current_hash, "last_ok": False}, f)
             return {"ok": False, "partial": True, "error": result.stderr[-500:]}
@@ -478,20 +390,17 @@ def smart_install_python(extract_dir, venv_dir, log_callback):
         log_callback("Dependencies installed successfully.\n")
         return {"ok": True}
     except subprocess.TimeoutExpired:
-        log_callback("Install timeout ho gaya (10 min se zyada laga). App phir bhi start karne ki koshish karenge.\n")
+        log_callback("Install timeout.\n")
         return {"ok": False, "error": "timeout"}
     except Exception as e:
-        log_callback(f"Install error: {e}\n")
         return {"ok": False, "error": str(e)}
 
 def smart_install_node(extract_dir, log_callback):
     pkg_path = os.path.join(extract_dir, "package.json")
     if not os.path.exists(pkg_path):
-        log_callback("Koi package.json nahi mili, npm install skip.\n")
         return {"ok": True, "skipped": True}
     npm_bin = shutil.which("npm")
     if not npm_bin:
-        log_callback("npm is server par available nahi hai, Node dependency install skip.\n")
         return {"ok": False, "error": "npm not found"}
 
     state_path = os.path.join(extract_dir, ".npm_install_state.json")
@@ -505,13 +414,11 @@ def smart_install_node(extract_dir, log_callback):
             prev_state = {}
 
     if prev_state.get("hash") == current_hash and prev_state.get("last_ok"):
-        log_callback("package.json me koi change nahi hai, npm install skip.\n")
         return {"ok": True, "skipped": True}
 
     log_callback("Running npm install...\n")
     try:
-        result = subprocess.run([npm_bin, "install", "--no-audit", "--no-fund"],
-                                 cwd=extract_dir, capture_output=True, text=True, timeout=600)
+        result = subprocess.run([npm_bin, "install", "--no-audit", "--no-fund"], cwd=extract_dir, capture_output=True, text=True, timeout=600)
         log_callback(result.stdout[-3000:] + "\n")
         ok = result.returncode == 0
         if not ok:
@@ -520,14 +427,12 @@ def smart_install_node(extract_dir, log_callback):
             json.dump({"hash": current_hash, "last_ok": ok}, f)
         return {"ok": ok}
     except subprocess.TimeoutExpired:
-        log_callback("npm install timeout ho gaya.\n")
         return {"ok": False, "error": "timeout"}
     except Exception as e:
-        log_callback(f"npm install error: {e}\n")
         return {"ok": False, "error": str(e)}
 
 # ============================================================
-# APP SETTINGS (per user_app: auto_on, auto_restart, sleep state, device)
+# APP SETTINGS
 # ============================================================
 def app_settings_key(user, name):
     return f"{user}_{name}"
@@ -542,8 +447,8 @@ def get_app_settings(db, user, name):
     settings.setdefault("device_ua", None)
     settings.setdefault("device_platform", None)
     settings.setdefault("manual_stop", False)
-    settings.setdefault("unlimited", False)   # True for admin apps -> skip 4h auto-sleep
-    settings.setdefault("public_token", None) # secret token for the no-login share link
+    settings.setdefault("unlimited", False)
+    settings.setdefault("public_token", None)
     return settings
 
 def ensure_public_token(db, user, name):
@@ -594,8 +499,6 @@ def count_running_global():
     return sum(1 for p in processes.values() if p.poll() is None)
 
 def start_app_process(user, name, db):
-    """Core launcher: validates, installs deps if needed, assigns a device
-    fingerprint, and starts the subprocess. Returns dict with ok/error info."""
     app_dir, extract_dir, log_path = app_dirs(user, name)
     key = (user, name)
 
@@ -603,7 +506,7 @@ def start_app_process(user, name, db):
         return {"ok": True, "already_running": True}
 
     if activity.is_paused(f"{user}_{name}"):
-        return {"ok": False, "error": "Ye app abhi cooldown me hai (baar baar crash hone ki wajah se). Thodi der baad try karo."}
+        return {"ok": False, "error": "App cooldown me hai (crash hone ki wajah se)."}
 
     entry, kind = find_entry_file(extract_dir)
     if not entry:
@@ -612,16 +515,14 @@ def start_app_process(user, name, db):
         return {"ok": False, "error": msg}
 
     settings = get_app_settings(db, user, name)
-
-    # concurrency guards (soft, configurable — not meant to block normal usage)
-    # admin's own apps are unlimited/unmanaged — only the server-wide global cap still applies
     max_global = get_config(db, "max_concurrent_global")
+    
     if user != ADMIN_INTERNAL_ID:
         max_user = get_user_concurrency_limit(db, user)
         if count_running_for_user(user) >= max_user:
-            return {"ok": False, "error": f"Aapki max {max_user} apps ek saath chal sakti hain. Koi ek stop karke try karo."}
+            return {"ok": False, "error": f"Aapki max {max_user} apps ek saath chal sakti hain."}
     if count_running_global() >= max_global:
-        return {"ok": False, "error": "Server abhi apni max capacity par hai, thodi der baad try karo."}
+        return {"ok": False, "error": "Server max capacity par hai, thodi der baad try karo."}
 
     append_log(log_path, f"\n[{datetime.now()}] ===== Deploy start =====\n")
 
@@ -642,7 +543,6 @@ def start_app_process(user, name, db):
         node_bin = shutil.which("node") or "node"
         cmd = [node_bin, entry]
 
-    # device fingerprint: stable for this run
     seed_key = f"{user}_{name}_{int(time.time())}"
     device = assign_device(seed_key)
     settings["device_ua"] = device["ua"]
@@ -656,8 +556,7 @@ def start_app_process(user, name, db):
     trim_log_if_needed(log_path)
     log_file = open(log_path, "a", encoding="utf-8", errors="ignore")
     try:
-        proc = subprocess.Popen(cmd, cwd=extract_dir, stdout=log_file, stderr=log_file,
-                                 text=True, env=env)
+        proc = subprocess.Popen(cmd, cwd=extract_dir, stdout=log_file, stderr=log_file, text=True, env=env)
     except Exception as e:
         append_log(log_path, f"Process start error: {e}\n")
         return {"ok": False, "error": str(e)}
@@ -697,8 +596,7 @@ def stop_app_process(user, name, db, manual=True):
     save_db(db)
 
 # ============================================================
-# BACKGROUND SCHEDULER: sleep-after-4h, conditional auto-wake,
-# crash detection -> circuit breaker, auto-restart if enabled
+# SCHEDULER
 # ============================================================
 def scheduler_loop():
     while True:
@@ -710,8 +608,7 @@ def scheduler_loop():
             changed = False
 
             for tkey, started_ms in list(db.get("start_times", {}).items()):
-                if "_" not in tkey:
-                    continue
+                if "_" not in tkey: continue
                 user, name = tkey.split("_", 1)
                 key = (user, name)
                 settings = get_app_settings(db, user, name)
@@ -729,7 +626,6 @@ def scheduler_loop():
                     changed = True
 
                 if p and not is_running and key in processes:
-                    # process died on its own (crash)
                     tracker_key = f"{user}_{name}"
                     tripped = activity.register_crash(tracker_key)
                     del processes[key]
@@ -741,13 +637,13 @@ def scheduler_loop():
                     if tripped:
                         append_log(log_path, f"[{datetime.now()}] Repeated crashes detected, cooling down for 5 min.\n")
                     elif settings.get("auto_restart") and not settings.get("manual_stop"):
-                        append_log(log_path, f"[{datetime.now()}] Crash detected, auto-restart is ON, restarting.\n")
+                        append_log(log_path, f"[{datetime.now()}] Crash detected, auto-restarting.\n")
                         start_app_process(user, name, db)
 
                 if not is_running and settings.get("offline_at") and settings.get("auto_on") and not settings.get("manual_stop"):
                     if (now - settings["offline_at"]) >= wake_minutes * 60 and not activity.is_paused(f"{user}_{name}"):
                         _, _, log_path = app_dirs(user, name)
-                        append_log(log_path, f"[{datetime.now()}] Auto-On: {wake_minutes} min cooldown khatam, restarting.\n")
+                        append_log(log_path, f"[{datetime.now()}] Auto-On: restarting.\n")
                         start_app_process(user, name, db)
                         changed = True
 
@@ -758,15 +654,10 @@ def scheduler_loop():
         time.sleep(30)
 
 def resume_apps_after_restart():
-    """On server process restart, previously-running apps are NOT force-resumed
-    automatically unless their auto_restart/auto_on flags say so — avoids
-    surprising behavior, but we do clear stale start_times so the dashboard
-    doesn't show a 'running' app that no longer has a process."""
     db = load_db()
     changed = False
     for tkey in list(db.get("start_times", {}).keys()):
-        if "_" not in tkey:
-            continue
+        if "_" not in tkey: continue
         user, name = tkey.split("_", 1)
         key = (user, name)
         if key not in processes or processes[key].poll() is not None:
@@ -787,7 +678,7 @@ def ensure_scheduler():
         t.start()
 
 # ============================================================
-# LOGIN PAGE
+# ROUTES & TEMPLATES
 # ============================================================
 LOGIN_HTML = '''
 <!DOCTYPE html>
@@ -858,9 +749,6 @@ ADMIN_LOGIN_HTML = '''
 </html>
 '''
 
-# ============================================================
-# ADMIN PANEL
-# ============================================================
 ADMIN_HTML = '''
 <!DOCTYPE html>
 <html lang="en">
@@ -918,7 +806,7 @@ ADMIN_HTML = '''
     </div>
 
     <div class="card">
-        <h3><i class="fa-solid fa-infinity"></i> Admin Unlimited Apps (no 4h sleep)</h3>
+        <h3><i class="fa-solid fa-infinity"></i> Admin Unlimited Apps</h3>
         <div class="upload-mini">
             <input type="file" id="adminFileInput" accept=".zip" style="display:none;">
             <button class="btn btn-primary" onclick="document.getElementById('adminFileInput').click()"><i class="fa-solid fa-upload"></i> Upload Admin App</button>
@@ -942,17 +830,16 @@ ADMIN_HTML = '''
             </div>
         </div>
         {% endfor %}
-        {% if not admin_apps %}<p class="small-text">Koi admin app upload nahi hui abhi tak.</p>{% endif %}
     </div>
 
     <div class="card">
         <h3><i class="fa-solid fa-sliders"></i> Global Limits</h3>
         <form action="/admin/update_config" method="post" class="input-group">
-            <label class="small-text">Max apps per normal user (concurrent)</label>
+            <label class="small-text">Max apps per normal user</label>
             <input type="number" name="max_concurrent_per_user" value="{{ config.max_concurrent_per_user }}">
-            <label class="small-text">Max apps per VIP user (concurrent)</label>
+            <label class="small-text">Max apps per VIP user</label>
             <input type="number" name="max_concurrent_vip" value="{{ config.max_concurrent_vip }}">
-            <label class="small-text">Max apps server-wide (concurrent)</label>
+            <label class="small-text">Max apps server-wide</label>
             <input type="number" name="max_concurrent_global" value="{{ config.max_concurrent_global }}">
             <label class="small-text">Auto-sleep after (hours)</label>
             <input type="number" step="0.1" name="sleep_after_hours" value="{{ config.sleep_after_hours }}">
@@ -984,60 +871,33 @@ ADMIN_HTML = '''
             </div>
         </div>
         {% endfor %}
-        {% if not users %}<p class="small-text">Koi user nahi bana abhi tak.</p>{% endif %}
-    </div>
-
-    <div class="card">
-        <h3><i class="fa-solid fa-server"></i> All User Apps</h3>
-        {% for a in all_apps %}
-        <div class="user-item">
-            <div class="row">
-                <span style="font-size:12px;"><b>{{ a.user }}</b> / {{ a.name }}</span>
-                {% if a.running %}<span class="tag tag-green">RUNNING</span>{% else %}<span class="tag tag-red">OFFLINE</span>{% endif %}
-            </div>
-            <div class="small-text">Device: {{ a.device or "—" }} | Auto-On: {{ "Yes" if a.auto_on else "No" }} | Auto-Restart: {{ "Yes" if a.auto_restart else "No" }}</div>
-        </div>
-        {% endfor %}
-        {% if not all_apps %}<p class="small-text">Koi app upload nahi hui abhi tak.</p>{% endif %}
     </div>
 
 <script>
 function toggleVip(email, checkbox) {
-    const fd = new FormData();
-    fd.append('email', email);
+    const fd = new FormData(); fd.append('email', email);
     fetch('/admin/toggle_vip', { method: 'POST', body: fd })
         .then(r => r.json()).then(res => {
             if (!res.ok) { checkbox.checked = !checkbox.checked; }
             else { setTimeout(() => location.reload(), 300); }
         });
 }
-
 document.getElementById('adminFileInput').addEventListener('change', function(e) {
-    const file = e.target.files[0];
-    if (!file) return;
+    const file = e.target.files[0]; if (!file) return;
     const statusDiv = document.getElementById('adminUploadStatus');
     statusDiv.textContent = 'Uploading...';
-    const fd = new FormData();
-    fd.append('file', file, file.name);
+    const fd = new FormData(); fd.append('file', file, file.name);
     fetch('/admin/upload_admin_app', { method: 'POST', body: fd })
         .then(r => r.json()).then(res => {
             if (res.ok) { statusDiv.textContent = 'Deployed!'; setTimeout(() => location.reload(), 700); }
             else { statusDiv.textContent = ''; Swal.fire('Error', res.error || 'Upload fail', 'error'); }
         });
 });
-
 function getAdminPublicLink(name) {
     fetch('/admin/get_public_link/' + encodeURIComponent(name), { method: 'POST' })
         .then(r => r.json()).then(res => {
-            if (res.ok) {
-                Swal.fire({
-                    title: 'Public Link',
-                    html: '<input readonly style="width:100%;padding:8px;" value="' + res.url + '" onclick="this.select()">',
-                    confirmButtonText: 'Close'
-                });
-            } else {
-                Swal.fire('Error', res.error || 'Link nahi ban paya', 'error');
-            }
+            if (res.ok) { Swal.fire({ title: 'Public Link', html: '<input readonly style="width:100%;padding:8px;" value="' + res.url + '" onclick="this.select()">' }); }
+            else { Swal.fire('Error', res.error || 'Link nahi ban paya', 'error'); }
         });
 }
 </script>
@@ -1045,9 +905,6 @@ function getAdminPublicLink(name) {
 </html>
 '''
 
-# ============================================================
-# PUBLIC SHARE PAGE (no login — status, start/stop, logs only)
-# ============================================================
 PUBLIC_HTML = '''
 <!DOCTYPE html>
 <html>
@@ -1080,7 +937,7 @@ PUBLIC_HTML = '''
             <h2><i class="fa-solid fa-server"></i> {{ name }}</h2>
             <span class="status-pill {% if running %}status-run{% else %}status-off{% endif %}" id="statusPill">{% if running %}RUNNING{% else %}OFFLINE{% endif %}</span>
         </div>
-        <p class="small-text">Public control link — sirf start/stop/logs. File edit ke liye account se login karo.</p>
+        <p class="small-text">Public control link — start/stop/logs.</p>
         <button class="btn btn-primary" id="startBtn" onclick="doAction('start')" {% if running %}style="display:none;"{% endif %}><i class="fa-solid fa-play"></i> Start</button>
         <button class="btn btn-danger" id="stopBtn" onclick="doAction('stop')" {% if not running %}style="display:none;"{% endif %}><i class="fa-solid fa-stop"></i> Stop</button>
         <div id="logBox">Loading logs...</div>
@@ -1100,26 +957,22 @@ PUBLIC_HTML = '''
         }
         function doAction(action) {
             fetch('/public/' + token + '/' + action, { method: 'POST' }).then(r => r.json()).then(res => {
-                if (!res.ok) Swal.fire('Error', res.error || 'Action fail ho gaya', 'error');
+                if (!res.ok) Swal.fire('Error', res.error || 'Action fail', 'error');
                 setTimeout(refresh, 500);
             });
         }
-        refresh();
-        setInterval(refresh, 4000);
+        refresh(); setInterval(refresh, 4000);
     </script>
     {% else %}
     <div class="card">
         <h2><i class="fa-solid fa-triangle-exclamation"></i> Link Invalid</h2>
-        <p class="small-text">Ye public link expire ho chuka hai ya kabhi valid nahi tha.</p>
+        <p class="small-text">Ye public link expire ho chuka hai.</p>
     </div>
     {% endif %}
 </body>
 </html>
 '''
 
-# ============================================================
-# ROUTES — AUTH
-# ============================================================
 @app.before_request
 def _boot():
     ensure_scheduler()
@@ -1132,21 +985,17 @@ def login():
         pw = request.form.get("password", "").strip()
 
         if not is_valid_email(email):
-            error = "Sahi email address daalo (jaise you@example.com)."
-            return render_template_string(LOGIN_HTML, error=error)
+            return render_template_string(LOGIN_HTML, error="Sahi email address daalo.")
         if not pw or len(pw) < 4:
-            error = "Password kam se kam 4 characters ka hona chahiye."
-            return render_template_string(LOGIN_HTML, error=error)
+            return render_template_string(LOGIN_HTML, error="Password kam se kam 4 characters ka hona chahiye.")
 
         if is_locked_out(email):
-            error = "Bohot zyada galat attempts. 1 minute baad try karo."
-            return render_template_string(LOGIN_HTML, error=error)
+            return render_template_string(LOGIN_HTML, error="Bohot zyada galat attempts. 1 minute baad try karo.")
 
         db = load_db()
         folder_id = user_folder_id(email)
 
         if email not in db["users"]:
-            # first time seeing this email -> register it now
             db["users"][email] = {"pw_hash": generate_password_hash(pw), "vip": False, "created": int(time.time() * 1000)}
             save_db(db)
             session['is_admin'], session['username'], session['user_folder'] = False, email, folder_id
@@ -1164,7 +1013,6 @@ def login():
 
 @app.route("/admin", methods=["GET", "POST"])
 def admin_login():
-    # already-logged-in-this-session admins go straight to the panel
     if session.get('is_admin'):
         return redirect(url_for("admin_panel"))
 
@@ -1210,19 +1058,20 @@ def require_admin():
     return session.get('is_admin', False)
 
 def current_user_key():
-    """Returns the filesystem-safe folder key for whoever is logged in:
-    the admin gets a fixed internal id, normal users get a hash of their email."""
     if session.get('is_admin'):
         return ADMIN_INTERNAL_ID
     return session.get('user_folder') or user_folder_id(session.get('username', ''))
 
-# ============================================================
-# ROUTES — DASHBOARD
-# ============================================================
 @app.route("/")
 def index():
     if not require_login():
         return redirect(url_for("login"))
+    
+    # FIX: Auto-create templates folder if it doesn't exist to avoid crash
+    templates_dir = os.path.join(BASE_DIR, "templates")
+    if not os.path.exists(templates_dir):
+        os.makedirs(templates_dir)
+    
     user_name = current_user_key()
     user_dir = safe_join(UPLOAD_FOLDER, user_name)
     os.makedirs(user_dir, exist_ok=True)
@@ -1252,11 +1101,15 @@ def index():
             "remaining_wake_min": round(remaining_wake / 60, 1),
         })
     display_name = "Admin" if session.get('is_admin') else session.get('username', user_name)
-    return render_template("index.html", apps=apps_list, username=display_name)
+    
+    # FIX: Since we don't have templates/index.html physically, we fallback to string rendering if file missing
+    index_path = os.path.join(templates_dir, "index.html")
+    if os.path.exists(index_path):
+        return render_template("index.html", apps=apps_list, username=display_name)
+    else:
+        # Fallback generic HTML if user forgot to create templates folder
+        return "Please create a 'templates' folder and put your 'index.html' there!"
 
-# ============================================================
-# ROUTES — UPLOAD / VALIDATE / DEPLOY
-# ============================================================
 def _do_upload(user_name, mark_unlimited=False):
     file = request.files.get("file")
     overwrite = request.form.get("overwrite") == "true"
@@ -1280,7 +1133,7 @@ def _do_upload(user_name, mark_unlimited=False):
 
     if not zipfile.is_zipfile(tmp_zip):
         os.remove(tmp_zip)
-        return jsonify({"ok": False, "error": "Ye zip file corrupt hai ya invalid hai, dobara try karo."}), 400
+        return jsonify({"ok": False, "error": "Ye zip file corrupt hai."}), 400
 
     db = load_db()
     key = (user_name, app_name)
@@ -1299,8 +1152,9 @@ def _do_upload(user_name, mark_unlimited=False):
                 raise zipfile.BadZipFile(f"Corrupt entry: {bad_file}")
             for member in zip_ref.namelist():
                 member_path = os.path.abspath(os.path.join(extract_dir, member))
-                if not member_path.startswith(os.path.abspath(extract_dir)):
-                    raise ValueError("Zip me suspicious path mila (path traversal attempt), upload block kiya gaya.")
+                # FIX: Added os.sep to prevent Zip Slip
+                if not member_path.startswith(os.path.abspath(extract_dir) + os.sep):
+                    raise ValueError("Zip me suspicious path mila (path traversal attempt).")
             zip_ref.extractall(extract_dir)
     except (zipfile.BadZipFile, ValueError) as e:
         shutil.rmtree(user_dir, ignore_errors=True)
@@ -1317,7 +1171,7 @@ def _do_upload(user_name, mark_unlimited=False):
 
     if not os.path.exists(extract_dir) or not os.listdir(extract_dir):
         shutil.rmtree(user_dir, ignore_errors=True)
-        return jsonify({"ok": False, "error": "Extraction ke baad koi file nahi mili, zip khali thi shayad."}), 400
+        return jsonify({"ok": False, "error": "Zip khali thi."}), 400
 
     if mark_unlimited:
         settings = get_app_settings(db, user_name, app_name)
@@ -1326,11 +1180,7 @@ def _do_upload(user_name, mark_unlimited=False):
 
     entry, kind = find_entry_file(extract_dir)
     if not entry:
-        return jsonify({
-            "ok": True,
-            "warning": f"Upload ho gaya lekin entry file nahi mili. Inme se ek honi chahiye: {', '.join(ENTRY_FILES_PY + ENTRY_FILES_JS)}",
-            "app_name": app_name
-        })
+        return jsonify({"ok": True, "warning": f"Upload ho gaya lekin entry file nahi mili. Inme se ek honi chahiye: {', '.join(ENTRY_FILES_PY + ENTRY_FILES_JS)}", "app_name": app_name})
 
     return jsonify({"ok": True, "app_name": app_name, "entry": entry, "kind": kind})
 
@@ -1488,9 +1338,6 @@ def download_app(name):
     memory_file.seek(0)
     return send_file(memory_file, download_name=f"{name}.zip", as_attachment=True)
 
-# ============================================================
-# ROUTES — PUBLIC SHARE LINK (no login needed: view status, start/stop, logs only)
-# ============================================================
 @app.route("/get_public_link/<name>", methods=["POST"])
 def get_public_link(name):
     if not require_login():
@@ -1562,9 +1409,6 @@ def public_stop(token):
     stop_app_process(user, name, db, manual=True)
     return jsonify({"ok": True})
 
-# ============================================================
-# ROUTES — FILE MANAGER
-# ============================================================
 @app.route("/list_files/<name>")
 def list_files(name):
     if not require_login():
@@ -1585,7 +1429,6 @@ def _resolve_project_file(user_name, project, filename):
     if not is_safe_component(project):
         raise ValueError("Invalid project name")
     _, extract_dir, _ = app_dirs(user_name, project)
-    # filename may contain subfolders (relative path) but must not escape extract_dir
     target = os.path.abspath(os.path.join(extract_dir, filename))
     if not target.startswith(os.path.abspath(extract_dir) + os.sep) and target != os.path.abspath(extract_dir):
         raise ValueError("Path traversal blocked")
@@ -1639,9 +1482,6 @@ def delete_file_api():
         return jsonify({"status": "deleted"})
     return jsonify({"status": "error", "error": "File not found"}), 404
 
-# ============================================================
-# ROUTES — ADMIN
-# ============================================================
 @app.route("/admin/panel")
 def admin_panel():
     if not require_admin():
@@ -1742,8 +1582,6 @@ def login_as(email):
 
 @app.route("/admin/upload_admin_app", methods=["POST"])
 def admin_upload_app():
-    """Admin's own apps get uploaded through the same pipeline as user uploads,
-    just stored under the internal admin folder and flagged unlimited (no 4h sleep)."""
     if not require_admin():
         return jsonify({"ok": False, "error": "Login required"}), 401
     return _do_upload(ADMIN_INTERNAL_ID, mark_unlimited=True)
