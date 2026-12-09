@@ -165,7 +165,7 @@ let currentFile = null;
 
 function closeModal(id) { document.getElementById(id).style.display = 'none'; }
 
-// ---------------- UPLOAD ----------------
+// ---------------- UPLOAD (FIXED) ----------------
 document.getElementById('fileInput').addEventListener('change', function(e) {
   const file = e.target.files[0];
   if (!file) return;
@@ -186,6 +186,7 @@ function doUpload(file, overwrite) {
 
   const xhr = new XMLHttpRequest();
   xhr.open('POST', '/upload', true);
+  
   xhr.upload.onprogress = function(e) {
     if (e.lengthComputable) {
       const pct = Math.round((e.loaded / e.total) * 100);
@@ -193,10 +194,20 @@ function doUpload(file, overwrite) {
       statusDiv.textContent = 'Uploading... ' + pct + '%';
     }
   };
+  
+  // FIXED ERROR HANDLING HERE
   xhr.onload = function() {
     progressWrap.style.display = 'none';
     let res;
-    try { res = JSON.parse(xhr.responseText); } catch(e) { res = {ok:false, error:'Server response samajh nahi aayi.'}; }
+    try { 
+        res = JSON.parse(xhr.responseText); 
+    } catch(e) { 
+        // If server returns HTML (like 500 Internal Server Error or 413 Request Entity Too Large)
+        console.error("Server returned non-JSON:", xhr.responseText);
+        statusDiv.textContent = 'Server error';
+        Swal.fire('Error', 'Server returned an error. Check terminal logs (Error Code: ' + xhr.status + ')', 'error');
+        return;
+    }
 
     if (res.needs_confirm) {
       Swal.fire({
@@ -227,11 +238,14 @@ function doUpload(file, overwrite) {
     statusDiv.textContent = 'Deploy ho gaya! Reloading...';
     setTimeout(() => location.reload(), 700);
   };
+  
+  // NETWORK ERROR (If server is completely down or CORS issue)
   xhr.onerror = function() {
     progressWrap.style.display = 'none';
     statusDiv.textContent = '';
-    Swal.fire('Error', 'Network error, dobara try karo.', 'error');
+    Swal.fire('Error', 'Network connection failed! Server is down or blocked.', 'error');
   };
+  
   xhr.send(formData);
 }
 
@@ -243,7 +257,7 @@ dz.addEventListener('drop', e => {
   if (e.dataTransfer.files.length) doUpload(e.dataTransfer.files[0], false);
 });
 
-// ---------------- RUN / RESTART with pre-check ----------------
+// ---------------- RUN / RESTART ----------------
 function runApp(name) {
   Swal.fire({ title: 'Starting...', text: name, didOpen: () => Swal.showLoading(), allowOutsideClick: false });
   fetch('/run/' + encodeURIComponent(name) + '?json=1').then(r => r.json()).then(res => {
@@ -260,7 +274,7 @@ function restartApp(name) {
   fetch('/restart/' + encodeURIComponent(name) + '?json=1').then(r => r.json()).then(res => {
     if (res.ok) { Swal.fire('Restarted!', '', 'success').then(() => location.reload()); }
     else { Swal.fire('Fail ho gaya', res.error || '', 'error'); }
-  });
+  }).catch(() => Swal.fire('Error', 'Network issue', 'error'));
 }
 
 function getPublicLink(name) {
@@ -269,13 +283,13 @@ function getPublicLink(name) {
       if (res.ok) {
         Swal.fire({
           title: 'Public Link (bina login)',
-          html: '<input readonly style="width:100%;padding:8px;font-size:12px;" value="' + res.url + '" onclick="this.select()"><p style="font-size:11px;opacity:0.7;margin-top:8px;">Ye link jisko bhi doge, wo start/stop/logs dekh sakega. File edit nahi kar payega.</p>',
+          html: '<input readonly style="width:100%;padding:8px;font-size:12px;" value="' + res.url + '" onclick="this.select()"><p style="font-size:11px;opacity:0.7;margin-top:8px;">Ye link jisko bhi doge, wo start/stop/logs dekh sakega.</p>',
           confirmButtonText: 'Close'
         });
       } else {
         Swal.fire('Error', res.error || 'Link nahi ban paya', 'error');
       }
-    });
+    }).catch(() => Swal.fire('Error', 'Network issue', 'error'));
 }
 
 function confirmDelete(name) {
