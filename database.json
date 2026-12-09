@@ -1,0 +1,21 @@
+{
+  "users": {
+    "cyberarafatofficial@gmail.com": {
+      "pw_hash": "scrypt:32768:8:1$sUHEfSeMbHqF9AP2$0bd3a7efe52a5d448eadd2eb040a014a4da32095cf0dad5b587e03ec0d0d4f2af041575fcc453700efc2d98bf5f0de558bd695dfbd4e3bd62f85e6e6f4b7f6dc",
+      "vip": false,
+      "created": 1796830611875
+    }
+  },
+  "admin_device_tokens": {},
+  "start_times": {},
+  "app_settings": {},
+  "public_tokens": {},
+  "config": {
+    "max_concurrent_per_user": 3,
+    "max_concurrent_vip": 10,
+    "max_concurrent_global": 25,
+    "sleep_after_hours": 4,
+    "auto_wake_after_minutes": 20,
+    "request_baseline_per_min": 30
+  }
+}
