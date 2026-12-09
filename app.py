@@ -1595,8 +1595,8 @@ def admin_get_public_link(name):
     db = load_db()
     token = ensure_public_token(db, ADMIN_INTERNAL_ID, name)
     return jsonify({"ok": True, "token": token, "url": url_for("public_view", token=token, _external=True)})
-
+# app.py এর সবচেয়ে নিচে 
 if __name__ == "__main__":
     ensure_scheduler()
     port = int(os.environ.get("PORT", 3522))
-    app.run(host="0.0.0.0", port=port, debug=False)
+    app.run(host="0.0.0.0", port=port, debug=True) # debug=True করে দিন সাময়িকভাবে
